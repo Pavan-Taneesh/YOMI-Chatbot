@@ -20,6 +20,7 @@ import wave
 import numpy as np
 from chatbot.dataset import load_titles, DATASET_PATH, find_named_title
 from chatbot.domain_detector import detect_domain
+from chatbot.controller import _last_subject
 
 try:
     from chatbot.controller import handle_message
@@ -308,7 +309,11 @@ def is_fallback(reply: str) -> bool:
 
 
 POSTER_ASK = re.compile(
-    r"^\s*(?:tell me about|what(?:'s| is)|who(?:'s| is)|explain|describe|summari[sz]e)\b",
+    r"^\s*(?:(?:hey|hi|ok|okay|please|kindly|can you|could you|would you|do you know|"
+    r"i want to know|i would like to know|i'd like to know)\s+)*"
+    r"(?:tell me (?:more )?about|what(?:'s| is)|who(?:'s| is)|explain|describe|summari[sz]e|"
+    r"give me (?:info|information|details) (?:on|about)|what do you know about|"
+    r"info(?:rmation)? (?:on|about))\b",
     re.IGNORECASE,
 )
 POSTER_SKIP = re.compile(r"recommend|suggest|similar|like|\bbest\b|\bnext\b", re.IGNORECASE)
@@ -352,22 +357,53 @@ def _poster_guess(raw: str, full: str = "", year: str = "") -> str | None:
 
     def _try(nm: str) -> str | None:
         for ln in order:
-            for n in (("The " + nm, nm) if had_the else (nm, "The " + nm)):
+            for n in ((nm, "The " + nm) if not had_the else ("The " + nm, nm)):
                 try:
-                    url = posters.get_poster(n, ln, year if ln in ("movie", "series") else "")
+                    if ln in ("movie", "series"):
+                        url = (posters.tmdb_info(n, "", year) or {}).get("poster") or ""
+                    elif ln in ("anime", "manga"):
+                        url = posters.anime_first(n, ln.upper())
+                    else:
+                        url = (facts._book(n) or {}).get("poster") or ""
                 except Exception:
                     continue
                 if url:
                     return url
         return None
 
-    url = _try(name)
-    if url:
-        return url
-    fixed = posters.spell_fix(name)  # typo: retry once with corrected spelling
-    if fixed.lower() != name.lower():
-        return _try(fixed)
-    return None
+
+_REPLY_SUBJ = re.compile(
+    r"^\W*([A-Z0-9][^.,:;!?\n]{0,60}?)\W*\s+(?:is|was|are|follows|tells|stars|centers|centres|revolves|focuses)\b"
+)
+_NOT_TITLE = {"here", "this", "that", "it", "there", "you", "i", "sorry", "yes", "no"}
+
+
+def _title_from_reply(reply: str) -> str:
+    m = _REPLY_SUBJ.match((reply or "").strip())
+    if not m:
+        return ""
+    t = m.group(1).strip(" *_\"'")
+    if t.lower() in _NOT_TITLE or not 1 <= len(t.split()) <= 6:
+        return ""
+    return t
+
+
+def _reply_poster(user_text: str, reply: str):
+    """Typo or mishearing: the reply names the real title. Look that one up."""
+    cand = _title_from_reply(reply)
+    if not cand:
+        return None
+    typed = " ".join(re.sub(r"[^\w\s]", " ", user_text.lower()).split())
+    if max(fuzz.partial_ratio(cand.lower(), typed), fuzz.ratio(cand.lower(), typed)) < 60:
+        return None  # reply is about something else
+    dom = detect_domain(cand, [])
+    rec = find_named_title(cand, titles or [], dom)
+    if rec and fuzz.ratio(cand.lower(), rec["title"].lower()) >= 78:
+        return posters.get_poster(rec["title"], wl.list_of(rec)) or None
+    info = facts.lookup("tell me about " + cand, dom)
+    if info and info.get("poster") and fuzz.ratio(info["title"].lower(), cand.lower()) >= 80:
+        return info["poster"]
+    return _poster_guess(cand, "", "")
 
 def _bare_title_poster(user_text: str, reply: str):
     """Poster for a bare title message. Only if reply names the same title."""
@@ -376,25 +412,69 @@ def _bare_title_poster(user_text: str, reply: str):
     info = facts.lookup(user_text, detect_domain(user_text, []))
     if info and info.get("poster") and info["title"].lower() in reply.lower():
         return info["poster"]
+    return _reply_poster(user_text, reply)
+
+CHAR_Q = re.compile(
+    r"\bcharacters?\b|\bplayed by\b|\bportray\w*|\bwho\s+(?:plays|played)\b"
+    r"|^\s*who(?:'s|\s+(?:is|was))\b",
+    re.IGNORECASE,
+)
+_CHAR_PATTERNS = [  # (regex, who_is_actor)
+    (re.compile(r"(?:character|role)\s+(?:portrayed|played)\s+by\s+(?P<who>.+?)\s+in\s+(?P<title>.+?)\s*$", re.I), True),
+    (re.compile(r"who\s+(?:is|was|plays|played)\s+(?P<who>.+?)\s+(?:in|from|of)\s+(?P<title>.+?)\s*$", re.I), False),
+    (re.compile(r"(?P<who>.+?)['’]s\s+(?:role|character)\s+in\s+(?P<title>.+?)\s*$", re.I), False),
+    (re.compile(r"(?:tell me about|describe)\s+(?:the\s+character\s+)?(?P<who>.+?)\s+(?:in|from|of)\s+(?P<title>.+?)\s*$", re.I), False),
+]
+
+
+def _parse_char(text: str):
+    text = (text or "").strip().rstrip(" .!?")
+    for rx, by_actor in _CHAR_PATTERNS:
+        m = rx.search(text)
+        if m:
+            return m["who"].strip(" '\""), m["title"].strip(" '\".,"), by_actor
     return None
+
+
+def _same_title(a: str, b: str) -> bool:
+    n = lambda s: re.sub(r"^(?:the|a|an)\s+", "", (s or "").strip().lower())
+    return posters._close(n(a), n(b))
+
+
+def _char_poster(who: str, ttl: str, by_actor: bool):
+    if re.fullmatch(r"(?:it|this|that|this one|that one|(?:the|this|that)\s+(?:movie|film|show|series|anime|manga|book|novel))",
+                    ttl.strip(), re.I):
+        ttl = _last_subject(st.session_state.get("messages", []))
+        if not ttl:
+            return None
+    """Character question: character image, else the film poster, else nothing. Never guesses."""
+    dom = detect_domain(ttl, [])
+    rec = find_named_title(ttl, titles or [], dom)
+    if rec:
+        name, list_name = rec["title"], wl.list_of(rec)
+        film = posters.get_poster(name, list_name) or None
+    else:
+        info = facts.lookup("tell me about " + ttl, dom)
+        want = posters.parse_title_query("tell me about " + ttl)[0]
+        if not info or not _same_title(info["title"], want):
+            return None  # title not verified: show nothing
+        name, film = info["title"], info.get("poster") or None
+        kind = info.get("kind", "")
+        list_name = kind if kind in ("movie", "series", "anime", "manga", "book") else ""
+    if who and not by_actor:
+        img = posters.get_character_image_any(who, name, list_name)
+        if img:
+            return img
+    return film
 
 def find_poster(user_text: str, reply: str = "") -> str | None:
     """Character image for 'who is X in Title'. Title cover for plain title questions."""
     try:
         ym = re.search(r"\b((?:19|20)\d{2})\b", reply or "") 
         year = ym.group(1) if ym else ""
-        cm = CHAR_ASK.match(user_text)
-        if cm and re.search(r"\b(character|role|who|plays?|played|portray\w*)\b", user_text, re.I):
-            char, ttl = cm.group(1).strip(), cm.group(2).strip()
-            rec = find_named_title(ttl, titles or [], detect_domain(ttl, []))
-            if rec:
-                img = posters.get_character_image_any(char, rec["title"], wl.list_of(rec))
-            else:
-                img = posters.get_character_image_any(char, ttl)
-            if img:
-                return img
-            info = facts.lookup("tell me about " + ttl, detect_domain(ttl, []))
-            return (info or {}).get("poster") or None
+        if CHAR_Q.search(user_text):
+            parsed = _parse_char(user_text)
+            return _char_poster(*parsed) if parsed else None
         m = POSTER_ASK.match(user_text)
         if POSTER_SKIP.search(user_text):
             return None
@@ -414,7 +494,7 @@ def find_poster(user_text: str, reply: str = "") -> str | None:
         info = facts.lookup(user_text, detect_domain(user_text, []))
         if info and info.get("poster"):
             return info["poster"]
-        return _poster_guess(posters.spell_fix(tail), user_text, year)    
+        return _reply_poster(user_text, reply) or _poster_guess(posters.spell_fix(tail), user_text, year)    
     except Exception as e:
         print("POSTER ERR", repr(e), flush=True)
         return None

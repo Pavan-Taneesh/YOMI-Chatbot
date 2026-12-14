@@ -136,6 +136,8 @@ def find_named_title(message: str, titles: list[dict], preferred_domain: str = "
         if len(t) < 5:
             continue  # short titles ("It", "Up") must match exactly, or fuzzy gives false hits
         threshold = 88 if len(t) < 8 else 85
+        if len(t) >= 12:
+            threshold = 78  # long titles tolerate more typos
         s = _fuzzy_score(words, rec["title"])
         if s >= threshold:
             scored.append((s, rec["domain"] == preferred_domain, len(t), rec))

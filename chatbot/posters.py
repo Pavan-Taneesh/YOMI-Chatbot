@@ -288,6 +288,22 @@ def parse_title_query(message: str) -> tuple[str, str, str]:
     return (stripped or title), lang, year
 
 
+def _phon(s: str) -> str:
+    """Sound-alike key: oo=u, ee=i, double letters merged. Oopiri and Uppiri both give 'upiri'."""
+    s = re.sub(r"[^a-z0-9 ]", "", (s or "").lower())
+    for a, b in (("oo", "u"), ("ee", "i"), ("ph", "f"), ("w", "v"), ("aa", "a"),
+                 ("th", "t"), ("dh", "d"), ("kh", "k"), ("bh", "b"), ("gh", "g"), ("y", "i")):
+        s = s.replace(a, b)
+    return re.sub(r"(.)\1+", r"\1", s)
+
+
+def _close(a: str, b: str) -> bool:
+    a, b = a.lower(), b.lower()
+    if fuzz.ratio(a, b) >= 85:
+        return True
+    return len(b) >= 4 and fuzz.ratio(_phon(a), _phon(b)) >= 85
+
+
 def _tmdb_lookup(name: str, lang: str, year: str, key: str):
     base = "https://api.themoviedb.org/3"
     q = urllib.parse.quote(name)
@@ -300,7 +316,7 @@ def _tmdb_lookup(name: str, lang: str, year: str, key: str):
     def year_of(r):
         return (r.get("release_date") or r.get("first_air_date") or "")[:4]
 
-    res = [r for r in res if fuzz.ratio(title_of(r).lower(), name.lower()) >= 85]
+    res = [r for r in res if _close(title_of(r), name)]
     if lang:
         res = [r for r in res if r.get("original_language") == lang]
     if year:
@@ -342,6 +358,10 @@ def tmdb_info(name: str, lang: str = "", year: str = ""):
         return cache[ck]
     try:
         info = _tmdb_lookup(name, lang, year, key)
+        if not info:
+            fixed = spell_fix(name)
+            if fixed.lower() != name.lower():
+                info = _tmdb_lookup(fixed, lang, year, key)
     except Exception:
         return None
     if info:
